@@ -1,57 +1,47 @@
 """
 Senital SMS Service
 -------------------
-Simple, secure web service for sending emergency SMS alerts
-(e.g. from Senital AI fall detection).
+Open-source emergency SMS gateway for Senital AI fall detection.
+
+Uses textbee (https://github.com/textbee/textbee) — an open-source
+Android SMS gateway. Your own phone + SIM sends the messages.
+No Twilio, no per-message fees.
 
 Endpoints:
   GET  /health          - Health check
   POST /send-sms        - Send an SMS (requires X-API-Key header)
 
 Environment variables (set in Render):
-  TWILIO_ACCOUNT_SID
-  TWILIO_AUTH_TOKEN
-  TWILIO_FROM_NUMBER    # E.164 format, e.g. +15551234567
-  API_KEY               # Shared secret for authenticating requests
+  TEXTBEE_API_KEY       - API key from textbee dashboard
+  TEXTBEE_BASE_URL      - Optional. Default: https://api.textbee.dev/api/v1
+                          (change this if you self-host textbee)
+  API_KEY               - Shared secret that protects *this* service
 """
 
 import os
 from typing import Optional
 
+import httpx
 from fastapi import FastAPI, Header, HTTPException, status
 from pydantic import BaseModel, Field
-from twilio.rest import Client
-from twilio.base.exceptions import TwilioRestException
 
 app = FastAPI(
     title="Senital SMS Service",
-    description="Emergency SMS gateway for Senital AI fall detection alerts",
-    version="1.0.0",
+    description="Open-source emergency SMS gateway for Senital AI (powered by textbee)",
+    version="2.0.0",
 )
 
 
 class SMSRequest(BaseModel):
     to: str = Field(..., description="Recipient phone number in E.164 format (e.g. +919876543210)")
     message: str = Field(..., min_length=1, max_length=1600, description="SMS body")
-    # Optional: you can add more fields later (priority, template_id, etc.)
 
 
 class SMSResponse(BaseModel):
     success: bool
-    sid: Optional[str] = None
+    batch_id: Optional[str] = None
     status: Optional[str] = None
     error: Optional[str] = None
-
-
-def get_twilio_client() -> Client:
-    account_sid = os.getenv("TWILIO_ACCOUNT_SID")
-    auth_token = os.getenv("TWILIO_AUTH_TOKEN")
-    if not account_sid or not auth_token:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Twilio credentials not configured",
-        )
-    return Client(account_sid, auth_token)
 
 
 def verify_api_key(x_api_key: Optional[str] = Header(None)) -> None:
@@ -71,46 +61,69 @@ def verify_api_key(x_api_key: Optional[str] = Header(None)) -> None:
 @app.get("/health")
 def health():
     """Simple health check for Render / uptime monitors."""
-    return {"status": "ok", "service": "senital-sms"}
+    return {"status": "ok", "service": "senital-sms", "backend": "textbee"}
 
 
 @app.post("/send-sms", response_model=SMSResponse)
-def send_sms(
+async def send_sms(
     body: SMSRequest,
     x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
 ):
     """
-    Send an SMS via Twilio.
+    Send an SMS via textbee (open-source Android SMS gateway).
 
     Required header: X-API-Key
     """
     verify_api_key(x_api_key)
 
-    from_number = os.getenv("TWILIO_FROM_NUMBER")
-    if not from_number:
+    textbee_key = os.getenv("TEXTBEE_API_KEY")
+    if not textbee_key:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="TWILIO_FROM_NUMBER not configured",
+            detail="TEXTBEE_API_KEY not configured",
         )
 
+    base_url = os.getenv("TEXTBEE_BASE_URL", "https://api.textbee.dev/api/v1").rstrip("/")
+    url = f"{base_url}/gateway/send-sms"
+
+    payload = {
+        "recipients": [body.to],
+        "message": body.message,
+    }
+
     try:
-        client = get_twilio_client()
-        message = client.messages.create(
-            body=body.message,
-            from_=from_number,
-            to=body.to,
-        )
-        return SMSResponse(
-            success=True,
-            sid=message.sid,
-            status=message.status,
-        )
-    except TwilioRestException as e:
-        # Don't leak internal Twilio details to the caller
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.post(
+                url,
+                json=payload,
+                headers={
+                    "x-api-key": textbee_key,
+                    "Content-Type": "application/json",
+                },
+            )
+
+        if resp.status_code == 200:
+            data = resp.json().get("data", {})
+            return SMSResponse(
+                success=True,
+                batch_id=data.get("smsBatchId"),
+                status="queued",
+            )
+
+        # textbee returned an error
+        try:
+            err_body = resp.json()
+            error_msg = err_body.get("message") or err_body.get("error") or resp.text
+        except Exception:
+            error_msg = resp.text or f"HTTP {resp.status_code}"
+
         return SMSResponse(
             success=False,
-            error=f"Twilio error: {e.msg} (code {e.code})",
+            error=f"textbee error ({resp.status_code}): {error_msg}",
         )
+
+    except httpx.TimeoutException:
+        return SMSResponse(success=False, error="Timeout talking to textbee")
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -118,11 +131,11 @@ def send_sms(
         )
 
 
-# Optional: root redirect for convenience
 @app.get("/")
 def root():
     return {
         "service": "Senital SMS Service",
+        "backend": "textbee (open-source)",
         "docs": "/docs",
         "health": "/health",
     }
