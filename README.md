@@ -1,8 +1,22 @@
 # Senital SMS Service
 
-Lightweight, secure web service that sends emergency SMS alerts (designed for **Senital AI** fall-detection system).
+Open-source emergency SMS gateway for **Senital AI** fall detection.
 
-Built with **FastAPI + Twilio**. Ready to deploy on **Render** in a few clicks.
+Uses **[textbee](https://github.com/textbee/textbee)** — a fully open-source Android SMS gateway.  
+Your own phone + SIM sends the messages. **No Twilio. No per-message fees.**
+
+---
+
+## How it works
+
+```
+Senital AI  →  This service (Render)  →  textbee API  →  Your Android phone  →  SMS
+```
+
+1. You install the free textbee Android app on any phone with a SIM.
+2. This thin FastAPI service (deployed on Render) receives authenticated requests from Senital AI.
+3. It forwards the message to textbee, which pushes it to your phone.
+4. Your phone sends the real SMS over the carrier network.
 
 ---
 
@@ -11,29 +25,120 @@ Built with **FastAPI + Twilio**. Ready to deploy on **Render** in a few clicks.
 - `POST /send-sms` – send an SMS (protected by API key)
 - `GET /health` – health check
 - Automatic OpenAPI docs at `/docs`
-- Environment-variable based configuration (no secrets in code)
+- Works with hosted textbee **or** self-hosted textbee
+- Zero commercial SMS provider dependency
 
 ---
 
-## Quick Start (local)
+## 1. Set up textbee (one-time)
+
+1. Create a free account at [textbee.dev](https://textbee.dev)
+2. Download the Android app from [textbee.dev/download](https://textbee.dev/download)
+3. Open the app → **Sign in with textbee** and connect the phone
+4. Grant SMS permissions
+5. In the dashboard → **Generate API Key** → copy it
+
+(You can also fully self-host textbee with Docker — see their [GitHub](https://github.com/textbee/textbee).)
+
+---
+
+## 2. Deploy this service on Render
+
+1. Go to [Render Dashboard](https://dashboard.render.com/) → **New +** → **Web Service**
+2. Connect the repo: `kk590/senital-sms-service`
+3. Settings:
+
+| Setting         | Value                                              |
+|-----------------|----------------------------------------------------|
+| Runtime         | Python 3                                           |
+| Build Command   | `pip install -r requirements.txt`                  |
+| Start Command   | `uvicorn main:app --host 0.0.0.0 --port $PORT`     |
+| Instance Type   | Free                                               |
+
+4. Environment Variables:
+
+| Key                | Value                                                                 |
+|--------------------|-----------------------------------------------------------------------|
+| `TEXTBEE_API_KEY`  | The API key you generated in the textbee dashboard                    |
+| `API_KEY`          | A long random secret that protects *this* service (e.g. `openssl rand -hex 32`) |
+| `TEXTBEE_BASE_URL` | *(optional)* Only if you self-host textbee. Default: `https://api.textbee.dev/api/v1` |
+
+5. Deploy.
+
+---
+
+## 3. API Usage
+
+### Send SMS
+
+```http
+POST /send-sms
+Content-Type: application/json
+X-API-Key: <your-API_KEY>
+
+{
+  "to": "+919876543210",
+  "message": "🚨 Senital Alert: Possible fall detected. Please check immediately."
+}
+```
+
+**Success**
+```json
+{
+  "success": true,
+  "batch_id": "66b1f2c3a4d5e6f7a8b9c0d2",
+  "status": "queued"
+}
+```
+
+**Error**
+```json
+{
+  "success": false,
+  "error": "textbee error (400): ..."
+}
+```
+
+### Health check
+
+```http
+GET /health
+→ {"status": "ok", "service": "senital-sms", "backend": "textbee"}
+```
+
+---
+
+## Integrating with Senital AI
+
+```python
+import requests
+
+def send_emergency_sms(phone: str, message: str):
+    resp = requests.post(
+        "https://YOUR-SERVICE.onrender.com/send-sms",
+        headers={
+            "Content-Type": "application/json",
+            "X-API-Key": "YOUR_API_KEY",
+        },
+        json={"to": phone, "message": message},
+        timeout=15,
+    )
+    return resp.json()
+```
+
+---
+
+## Local development
 
 ```bash
-# 1. Clone
 git clone https://github.com/kk590/senital-sms-service.git
 cd senital-sms-service
-
-# 2. Create virtualenv & install
-python -m venv .venv
-source .venv/bin/activate   # Windows: .venv\Scripts\activate
+python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 
-# 3. Set env vars
-export TWILIO_ACCOUNT_SID=ACxxxxxxxx
-export TWILIO_AUTH_TOKEN=your_auth_token
-export TWILIO_FROM_NUMBER=+15551234567
+export TEXTBEE_API_KEY=your_textbee_key
 export API_KEY=super-secret-key-change-me
 
-# 4. Run
 uvicorn main:app --reload --port 8000
 ```
 
@@ -48,111 +153,15 @@ curl -X POST http://localhost:8000/send-sms \
 
 ---
 
-## Deploy on Render (recommended)
+## Why textbee?
 
-### 1. Create a new Web Service
-
-1. Go to [Render Dashboard](https://dashboard.render.com/) → **New +** → **Web Service**
-2. Connect the GitHub repo: `kk590/senital-sms-service`
-3. Settings:
-
-| Setting            | Value                          |
-|--------------------|--------------------------------|
-| Name               | `senital-sms` (or whatever)    |
-| Region             | Closest to your users          |
-| Branch             | `main`                         |
-| Runtime            | **Python 3**                   |
-| Build Command      | `pip install -r requirements.txt` |
-| Start Command      | `uvicorn main:app --host 0.0.0.0 --port $PORT` |
-| Instance Type      | Free (or Starter)              |
-
-### 2. Environment Variables
-
-In the Render service → **Environment**:
-
-| Key                   | Value                                      |
-|-----------------------|--------------------------------------------|
-| `TWILIO_ACCOUNT_SID`  | Your Twilio Account SID                    |
-| `TWILIO_AUTH_TOKEN`   | Your Twilio Auth Token                     |
-| `TWILIO_FROM_NUMBER`  | Your Twilio phone number (E.164)           |
-| `API_KEY`             | A long random secret (e.g. `openssl rand -hex 32`) |
-
-### 3. Deploy
-
-Click **Create Web Service**. Render will build and deploy.  
-Your service URL will look like: `https://senital-sms.onrender.com`
-
----
-
-## API Usage
-
-### Send SMS
-
-```http
-POST /send-sms
-Content-Type: application/json
-X-API-Key: <your-api-key>
-
-{
-  "to": "+919876543210",
-  "message": "🚨 Senital Alert: Possible fall detected at 14:32. Please check immediately."
-}
-```
-
-**Success response**
-```json
-{
-  "success": true,
-  "sid": "SMxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
-  "status": "queued"
-}
-```
-
-**Error response**
-```json
-{
-  "success": false,
-  "error": "Twilio error: ..."
-}
-```
-
-### Health check
-
-```http
-GET /health
-→ {"status": "ok", "service": "senital-sms"}
-```
-
----
-
-## Integrating with Senital AI
-
-From your fall-detection backend / edge device, just call the endpoint when a high-confidence fall is detected:
-
-```python
-import requests
-
-def send_emergency_sms(phone: str, message: str):
-    resp = requests.post(
-        "https://YOUR-SERVICE.onrender.com/send-sms",
-        headers={
-            "Content-Type": "application/json",
-            "X-API-Key": "YOUR_API_KEY",
-        },
-        json={"to": phone, "message": message},
-        timeout=10,
-    )
-    return resp.json()
-```
-
----
-
-## Security Notes
-
-- Never commit Twilio credentials or `API_KEY`.
-- Use a strong random `API_KEY`.
-- Consider adding rate limiting (e.g. with `slowapi`) for production.
-- Twilio trial accounts can only send to verified numbers.
+|                    | textbee                          | Twilio              |
+|--------------------|----------------------------------|---------------------|
+| Cost per SMS       | Your carrier plan (often free)   | Per-message fee     |
+| Sender number      | Your own real SIM                | Rented number       |
+| Open source        | Yes (AGPLv3)                     | No                  |
+| Self-hostable      | Yes                              | No                  |
+| Setup time         | ~3 minutes                       | Account + compliance |
 
 ---
 
