@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: senital-sms
+    name: shared-sms-gateway
     runtime: python
     plan: free
     buildCommand: pip install -r requirements.txt
@@ -8,7 +8,9 @@ services:
     envVars:
       - key: TEXTBEE_API_KEY
         sync: false
-      - key: API_KEY
-        generateValue: true
+      - key: PRODUCTS
+        sync: false
       - key: TEXTBEE_BASE_URL
         value: https://api.textbee.dev/api/v1
+      - key: ADMIN_KEY
+        generateValue: true
