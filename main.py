@@ -1,80 +1,179 @@
 """
-Senital SMS Service
--------------------
-Open-source emergency SMS gateway for Senital AI fall detection.
+Shared SMS Gateway Service
+--------------------------
+A common, open-source SMS web service that any of your SaaS products can use.
 
-Uses textbee (https://github.com/textbee/textbee) — an open-source
-Android SMS gateway. Your own phone + SIM sends the messages.
-No Twilio, no per-message fees.
+Backend: textbee (https://github.com/textbee/textbee) — Android phone + SIM.
+No Twilio, no per-message commercial fees.
+
+Designed for multiple products (Senital, Measulor, ScopePilot, etc.).
 
 Endpoints:
-  GET  /health          - Health check
-  POST /send-sms        - Send an SMS (requires X-API-Key header)
+  GET  /health              - Health check
+  GET  /products            - List registered products (admin)
+  POST /v1/sms/send         - Send SMS (authenticated by product API key)
 
-Environment variables (set in Render):
-  TEXTBEE_API_KEY       - API key from textbee dashboard
-  TEXTBEE_BASE_URL      - Optional. Default: https://api.textbee.dev/api/v1
-                          (change this if you self-host textbee)
-  API_KEY               - Shared secret that protects *this* service
+Auth model:
+  Each SaaS product gets its own API key.
+  Keys are defined in the PRODUCTS env var (JSON).
+
+Example PRODUCTS env:
+  {
+    "senital":  {"api_key": "sk_senital_xxx",  "name": "Senital AI"},
+    "measulor": {"api_key": "sk_measulor_xxx", "name": "Measulor"},
+    "scopepilot": {"api_key": "sk_scope_xxx", "name": "ScopePilot AI"}
+  }
+
+Other env vars:
+  TEXTBEE_API_KEY     - textbee API key
+  TEXTBEE_BASE_URL    - optional, default https://api.textbee.dev/api/v1
+  ADMIN_KEY           - optional, protects /products endpoint
 """
 
+from __future__ import annotations
+
+import json
+import logging
 import os
-from typing import Optional
+from datetime import datetime, timezone
+from typing import Any, Dict, Optional
 
 import httpx
-from fastapi import FastAPI, Header, HTTPException, status
+from fastapi import FastAPI, Header, HTTPException, Request, status
 from pydantic import BaseModel, Field
 
+# ---------------------------------------------------------------------------
+# Logging
+# ---------------------------------------------------------------------------
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("sms-gateway")
+
+# ---------------------------------------------------------------------------
+# App
+# ---------------------------------------------------------------------------
 app = FastAPI(
-    title="Senital SMS Service",
-    description="Open-source emergency SMS gateway for Senital AI (powered by textbee)",
-    version="2.0.0",
+    title="Shared SMS Gateway",
+    description="Common open-source SMS service for multiple SaaS products (powered by textbee)",
+    version="3.0.0",
 )
 
-
+# ---------------------------------------------------------------------------
+# Models
+# ---------------------------------------------------------------------------
 class SMSRequest(BaseModel):
-    to: str = Field(..., description="Recipient phone number in E.164 format (e.g. +919876543210)")
+    to: str = Field(..., description="Recipient in E.164 format, e.g. +919876543210")
     message: str = Field(..., min_length=1, max_length=1600, description="SMS body")
+    # Optional metadata for your own tracking
+    reference: Optional[str] = Field(None, description="Your internal reference / event id")
 
 
 class SMSResponse(BaseModel):
     success: bool
+    product: Optional[str] = None
     batch_id: Optional[str] = None
     status: Optional[str] = None
     error: Optional[str] = None
 
 
-def verify_api_key(x_api_key: Optional[str] = Header(None)) -> None:
-    expected = os.getenv("API_KEY")
-    if not expected:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="API_KEY not configured on server",
-        )
-    if not x_api_key or x_api_key != expected:
+# ---------------------------------------------------------------------------
+# Product registry (loaded from env)
+# ---------------------------------------------------------------------------
+def load_products() -> Dict[str, Dict[str, str]]:
+    """
+    PRODUCTS env must be a JSON object:
+    {
+      "product_slug": {"api_key": "...", "name": "Display Name"},
+      ...
+    }
+    """
+    raw = os.getenv("PRODUCTS", "{}").strip()
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError("PRODUCTS must be a JSON object")
+        return data
+    except Exception as e:
+        log.error("Failed to parse PRODUCTS env: %s", e)
+        return {}
+
+
+def resolve_product(api_key: Optional[str]) -> tuple[str, Dict[str, str]]:
+    """
+    Look up the product by its API key.
+    Returns (product_slug, product_config).
+    """
+    if not api_key:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid or missing API key",
+            detail="Missing X-API-Key header",
         )
 
+    products = load_products()
+    if not products:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="No products configured (PRODUCTS env is empty)",
+        )
 
+    for slug, cfg in products.items():
+        if cfg.get("api_key") == api_key:
+            return slug, cfg
+
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Invalid API key",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Routes
+# ---------------------------------------------------------------------------
 @app.get("/health")
 def health():
-    """Simple health check for Render / uptime monitors."""
-    return {"status": "ok", "service": "senital-sms", "backend": "textbee"}
+    products = load_products()
+    return {
+        "status": "ok",
+        "service": "shared-sms-gateway",
+        "backend": "textbee",
+        "products_registered": len(products),
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
 
 
-@app.post("/send-sms", response_model=SMSResponse)
+@app.get("/products")
+def list_products(x_admin_key: Optional[str] = Header(None, alias="X-Admin-Key")):
+    """
+    List registered products (names + slugs only, no keys).
+    Protected by ADMIN_KEY if set.
+    """
+    admin = os.getenv("ADMIN_KEY")
+    if admin and x_admin_key != admin:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Unauthorized")
+
+    products = load_products()
+    return {
+        "products": [
+            {"slug": slug, "name": cfg.get("name", slug)}
+            for slug, cfg in products.items()
+        ]
+    }
+
+
+@app.post("/v1/sms/send", response_model=SMSResponse)
 async def send_sms(
     body: SMSRequest,
+    request: Request,
     x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
 ):
     """
-    Send an SMS via textbee (open-source Android SMS gateway).
+    Send an SMS on behalf of a registered product.
 
-    Required header: X-API-Key
+    Auth: X-API-Key header (product-specific key from PRODUCTS env)
     """
-    verify_api_key(x_api_key)
+    product_slug, product_cfg = resolve_product(x_api_key)
+    product_name = product_cfg.get("name", product_slug)
 
     textbee_key = os.getenv("TEXTBEE_API_KEY")
     if not textbee_key:
@@ -91,6 +190,13 @@ async def send_sms(
         "message": body.message,
     }
 
+    log.info(
+        "SMS request product=%s to=%s ref=%s",
+        product_slug,
+        body.to,
+        body.reference or "-",
+    )
+
     try:
         async with httpx.AsyncClient(timeout=30.0) as client:
             resp = await client.post(
@@ -104,38 +210,65 @@ async def send_sms(
 
         if resp.status_code == 200:
             data = resp.json().get("data", {})
+            batch_id = data.get("smsBatchId")
+            log.info(
+                "SMS queued product=%s batch_id=%s",
+                product_slug,
+                batch_id,
+            )
             return SMSResponse(
                 success=True,
-                batch_id=data.get("smsBatchId"),
+                product=product_slug,
+                batch_id=batch_id,
                 status="queued",
             )
 
-        # textbee returned an error
         try:
             err_body = resp.json()
             error_msg = err_body.get("message") or err_body.get("error") or resp.text
         except Exception:
             error_msg = resp.text or f"HTTP {resp.status_code}"
 
+        log.warning(
+            "SMS failed product=%s status=%s error=%s",
+            product_slug,
+            resp.status_code,
+            error_msg,
+        )
         return SMSResponse(
             success=False,
+            product=product_slug,
             error=f"textbee error ({resp.status_code}): {error_msg}",
         )
 
     except httpx.TimeoutException:
-        return SMSResponse(success=False, error="Timeout talking to textbee")
+        log.error("Timeout product=%s", product_slug)
+        return SMSResponse(success=False, product=product_slug, error="Timeout talking to textbee")
     except Exception as e:
+        log.exception("Unexpected error product=%s", product_slug)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=str(e),
         )
 
 
+# Keep old path for backward compatibility (maps to same handler)
+@app.post("/send-sms", response_model=SMSResponse, include_in_schema=False)
+async def send_sms_legacy(
+    body: SMSRequest,
+    request: Request,
+    x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
+):
+    return await send_sms(body, request, x_api_key)
+
+
 @app.get("/")
 def root():
     return {
-        "service": "Senital SMS Service",
+        "service": "Shared SMS Gateway",
+        "version": "3.0.0",
         "backend": "textbee (open-source)",
         "docs": "/docs",
         "health": "/health",
+        "send": "POST /v1/sms/send",
     }
