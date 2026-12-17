@@ -7,6 +7,8 @@ Built for multiple products (Senital, Measulor, ScopePilot, etc.) sharing one SM
 **Backend:** [textbee](https://github.com/textbee/textbee) (open-source Android SMS gateway)  
 **No Twilio. No per-message commercial fees.** Your own phone + SIM does the sending.
 
+**Deploy on:** [Vercel](#deploy-on-vercel) (recommended) · [Render](#deploy-on-render)
+
 ---
 
 ## Architecture
@@ -20,7 +22,7 @@ Built for multiple products (Senital, Measulor, ScopePilot, etc.) sharing one SM
        └─────────────────┼─────────────────┘
                          ▼
               ┌─────────────────────┐
-              │  Shared SMS Gateway │  ← this service (Render)
+              │  Shared SMS Gateway │  ← this service
               │  /v1/sms/send       │
               └──────────┬──────────┘
                          ▼
@@ -34,56 +36,88 @@ Each product gets its **own API key**. The gateway knows which product sent the 
 
 ---
 
-## Quick setup
+## Deploy on Vercel
 
-### 1. textbee (one-time)
+Vercel auto-detects the FastAPI `app` in `main.py`.
 
-1. Create account at [textbee.dev](https://textbee.dev)
-2. Install the Android app → connect a phone with SIM
-3. Generate an API key in the dashboard
+### One-click / Git
 
-### 2. Deploy this service on Render
+1. Go to [vercel.com/new](https://vercel.com/new)
+2. Import `kk590/senital-sms-service`
+3. Framework preset: leave as detected (or **Other**)
+4. Add environment variables (see below)
+5. Deploy
 
-1. **New → Web Service** → connect `kk590/senital-sms-service`
-2. Runtime: **Python 3**
-3. Build: `pip install -r requirements.txt`
-4. Start: `uvicorn main:app --host 0.0.0.0 --port $PORT`
+### CLI
 
-### 3. Environment variables
+```bash
+npm i -g vercel
+vercel link
+vercel env add TEXTBEE_API_KEY
+vercel env add PRODUCTS
+# optional:
+# vercel env add TEXTBEE_BASE_URL
+# vercel env add ADMIN_KEY
+vercel --prod
+```
+
+### Environment variables (Vercel → Project → Settings → Environment Variables)
 
 | Key | Required | Description |
 |-----|----------|-------------|
-| `TEXTBEE_API_KEY` | Yes | API key from textbee dashboard |
-| `PRODUCTS` | Yes | JSON map of your products (see below) |
-| `TEXTBEE_BASE_URL` | No | Default `https://api.textbee.dev/api/v1` (change if self-hosting) |
+| `TEXTBEE_API_KEY` | Yes | API key from [textbee dashboard](https://textbee.dev) |
+| `PRODUCTS` | Yes | JSON map of products (see format below) |
+| `TEXTBEE_BASE_URL` | No | Default `https://api.textbee.dev/api/v1` |
 | `ADMIN_KEY` | No | Protects `GET /products` |
 
-#### `PRODUCTS` format
+#### `PRODUCTS` format (paste as one line in Vercel)
 
 ```json
-{
-  "senital": {
-    "api_key": "sk_senital_a1b2c3d4e5f6",
-    "name": "Senital AI"
-  },
-  "measulor": {
-    "api_key": "sk_measulor_x9y8z7w6v5",
-    "name": "Measulor"
-  },
-  "scopepilot": {
-    "api_key": "sk_scope_p0o9i8u7",
-    "name": "ScopePilot AI"
-  }
-}
+{"senital":{"api_key":"sk_senital_xxx","name":"Senital AI"},"measulor":{"api_key":"sk_measulor_xxx","name":"Measulor"}}
 ```
 
-Generate strong keys, e.g.:
+Generate keys:
 
 ```bash
-openssl rand -hex 24   # → use as sk_<product>_<hex>
+openssl rand -hex 24
 ```
 
-On Render, put the entire JSON as the value of the `PRODUCTS` env var (single line is fine).
+After deploy, your base URL looks like:
+
+`https://senital-sms-service.vercel.app`
+
+Test:
+
+```bash
+curl https://YOUR-APP.vercel.app/health
+
+curl -X POST https://YOUR-APP.vercel.app/v1/sms/send \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: sk_measulor_xxx" \
+  -d '{"to":"+919876543210","message":"Measulor OTP test"}'
+```
+
+---
+
+## Deploy on Render
+
+1. **New → Web Service** → connect this repo
+2. Runtime: **Python 3**
+3. Build: `pip install -r requirements.txt`
+4. Start: `uvicorn main:app --host 0.0.0.0 --port $PORT`
+5. Set the same env vars as above (`TEXTBEE_API_KEY`, `PRODUCTS`, …)
+
+Or use the included `render.yaml` Blueprint.
+
+---
+
+## textbee setup (one-time)
+
+1. Create account at [textbee.dev](https://textbee.dev)
+2. Install the Android app → connect a phone with SIM
+3. Generate an API key → put it in `TEXTBEE_API_KEY`
+
+(You can self-host textbee later; then set `TEXTBEE_BASE_URL`.)
 
 ---
 
@@ -94,12 +128,12 @@ On Render, put the entire JSON as the value of the `PRODUCTS` env var (single li
 ```http
 POST /v1/sms/send
 Content-Type: application/json
-X-API-Key: sk_senital_a1b2c3d4e5f6
+X-API-Key: sk_measulor_xxx
 
 {
   "to": "+919876543210",
-  "message": "🚨 Fall detected. Please check immediately.",
-  "reference": "fall-event-abc123"   // optional, for your own tracking
+  "message": "Your login code is 482913",
+  "reference": "otp-abc" 
 }
 ```
 
@@ -107,18 +141,9 @@ X-API-Key: sk_senital_a1b2c3d4e5f6
 ```json
 {
   "success": true,
-  "product": "senital",
-  "batch_id": "66b1f2c3a4d5e6f7a8b9c0d2",
+  "product": "measulor",
+  "batch_id": "66b1f2c3…",
   "status": "queued"
-}
-```
-
-**Error**
-```json
-{
-  "success": false,
-  "product": "senital",
-  "error": "textbee error (400): ..."
 }
 ```
 
@@ -128,52 +153,59 @@ X-API-Key: sk_senital_a1b2c3d4e5f6
 GET /health
 ```
 
-### List products (optional)
+### List products
 
 ```http
 GET /products
 X-Admin-Key: <ADMIN_KEY>
 ```
 
+Interactive docs: `/docs`
+
 ---
 
-## Using it from any SaaS product
+## Using from Measulor (phone OTP)
+
+On Measulor set:
+
+```bash
+SMS_PROVIDER=shared
+SMS_GATEWAY_URL=https://YOUR-APP.vercel.app
+SMS_GATEWAY_API_KEY=sk_measulor_xxx
+OTP_DEV_RETURN_CODE=false
+```
+
+---
+
+## Using from any SaaS product
 
 ```python
 import requests
 
-SMS_GATEWAY_URL = "https://your-sms-gateway.onrender.com"
-PRODUCT_API_KEY = "sk_senital_a1b2c3d4e5f6"   # different key per product
-
-def send_sms(to: str, message: str, reference: str | None = None):
-    payload = {"to": to, "message": message}
-    if reference:
-        payload["reference"] = reference
-
-    resp = requests.post(
-        f"{SMS_GATEWAY_URL}/v1/sms/send",
-        headers={
-            "Content-Type": "application/json",
-            "X-API-Key": PRODUCT_API_KEY,
-        },
-        json=payload,
-        timeout=15,
-    )
-    return resp.json()
+resp = requests.post(
+    "https://YOUR-APP.vercel.app/v1/sms/send",
+    headers={
+        "Content-Type": "application/json",
+        "X-API-Key": "sk_your_product_xxx",
+    },
+    json={
+        "to": "+919876543210",
+        "message": "Hello from my SaaS",
+        "reference": "optional-id",
+    },
+    timeout=15,
+)
+print(resp.json())
 ```
-
-Each product only needs:
-- The shared gateway URL
-- Its own `X-API-Key`
 
 ---
 
-## Adding a new product later
+## Adding a new product
 
-1. Generate a new key: `openssl rand -hex 24`
-2. Add an entry to the `PRODUCTS` JSON env var on Render
-3. Redeploy / restart the service
-4. Give that key to the new product’s backend
+1. Generate a key: `openssl rand -hex 24`
+2. Add it to the `PRODUCTS` JSON env on Vercel/Render
+3. Redeploy / restart
+4. Give that key to the product’s backend
 
 No code change required.
 
@@ -188,30 +220,21 @@ python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 
 export TEXTBEE_API_KEY=your_textbee_key
-export PRODUCTS='{"senital":{"api_key":"sk_test_123","name":"Senital AI"}}'
+export PRODUCTS='{"measulor":{"api_key":"sk_test_123","name":"Measulor"}}'
 
+# Option A: uvicorn
 uvicorn main:app --reload --port 8000
+
+# Option B: Vercel local
+# vercel dev
 ```
 
 ```bash
 curl -X POST http://localhost:8000/v1/sms/send \
   -H "Content-Type: application/json" \
   -H "X-API-Key: sk_test_123" \
-  -d '{"to":"+919876543210","message":"Test from shared gateway"}'
+  -d '{"to":"+919876543210","message":"Test"}'
 ```
-
----
-
-## Why this design?
-
-| Goal | How it’s solved |
-|------|-----------------|
-| One SMS backend for all products | Single Render service |
-| Isolate products | Separate API keys per product |
-| Know who sent what | Product slug logged + returned |
-| Add products without code changes | Just update `PRODUCTS` env |
-| Stay open-source / cheap | textbee + your own SIM |
-| No vendor lock-in | Can self-host textbee anytime |
 
 ---
 
